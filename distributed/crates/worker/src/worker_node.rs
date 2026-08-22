@@ -363,12 +363,15 @@ impl<T: ZiskBackend + 'static> WorkerNodeGrpc<T> {
     pub async fn run(&mut self) -> Result<()> {
         assert!(self.worker.local_rank() == 0, "WorkerNodeGrpc should only be run by rank 0");
 
+        crate::health::serve();
+
         // Process-long channel: tasks scheduled before a stream drop must
         // still be deliverable on the next reconnect.
         let (raw_tx, mut loop_rx) = mpsc::unbounded_channel::<LoopEvent>();
         let loop_tx = LoopEventSender::new(raw_tx);
 
         loop {
+            crate::health::tick();
             match self.worker.state() {
                 WorkerState::Disconnected => {
                     if let Err(e) = self.connect_and_run(&loop_tx, &mut loop_rx).await {
@@ -459,6 +462,7 @@ impl<T: ZiskBackend + 'static> WorkerNodeGrpc<T> {
 
         // Main non-blocking event loop
         loop {
+            crate::health::tick();
             // Take the computation handle out so select! can poll it directly:
             // happy path fires the channel arm (handle put back), panic/cancel
             // fires the handle arm. `biased` orders branches loop events >
@@ -725,6 +729,9 @@ impl<T: ZiskBackend + 'static> WorkerNodeGrpc<T> {
                             "[Setup] job_id {} Failed setup for hash_id {}: {}",
                             job_id, hash_id, e
                         );
+                        if format!("{e:#}").contains("can serve no more requests") {
+                            crate::health::mark_unrecoverable("an ASM service cannot start again");
+                        }
                         Self::build_setup_program_ack(
                             job_id.as_string(),
                             worker_id,
@@ -1943,6 +1950,11 @@ impl<T: ZiskBackend + 'static> WorkerNodeGrpc<T> {
         // Send an explicit failure using the request's `job_id`.
         if let Err(e) = dispatch {
             error!("Failed to dispatch task {job_id}: {e:#}");
+            // A dead ASM service that the next activation cannot start again, as when its
+            // process finds /dev/shm full, needs a new process.
+            if format!("{e:#}").contains("can serve no more requests") {
+                crate::health::mark_unrecoverable("an ASM service cannot start again");
+            }
             let response = WorkerMessage {
                 payload: Some(worker_message::Payload::ExecuteTaskResponse(ExecuteTaskResponse {
                     worker_id: self.worker_config.worker.worker_id.as_string(),
